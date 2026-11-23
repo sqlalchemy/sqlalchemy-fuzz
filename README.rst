@@ -211,6 +211,10 @@ run:
   seeds is more likely an existing bug than a new one.  The sampling is
   seeded with the run id, so ``main`` and ``rel_2_0`` get the same seeds,
   and the report gives the command that runs them again.
+* Runs the seeds named in the open fuzz issues (below) again.  Most
+  findings come from sampled seeds, which the next run won't sample
+  again, so without this a check would look fixed just because nothing
+  tried the seeds that found it.
 
 The weekly run files what it finds as issues in this repo, one per fuzzer
 and check, and keeps them up to date:
@@ -220,8 +224,9 @@ and check, and keeps them up to date:
 * once a finding is triaged, the SQLAlchemy issue it led to is linked
   from the fuzz issue, as ``sqlalchemy/sqlalchemy#NNNN`` in a comment, or
   by mentioning the fuzz issue from the SQLAlchemy issue
-* when the check passes on every branch tested and every linked
-  SQLAlchemy issue is closed, the run closes the fuzz issue; while a
+* when the check passes on every branch tested, including on every seed
+  named in the fuzz issue, and every linked SQLAlchemy issue is closed,
+  the run closes the fuzz issue; while a
   linked issue is still open, it labels the fuzz issue ``fuzz-passing``
   and waits
 * if the check fails again later, a new issue is opened that links to the
@@ -257,7 +262,9 @@ a release::
 
 ``--sample N`` also runs N seeds sampled from outside that range, as the
 workflow does; the report shows the ``--sample-seed`` that runs the same
-ones again.  ``--procs`` sets the number of worker processes (default: one per CPU);
+ones again.  ``--retry SEED,...`` also runs the seeds given, as the
+workflow does with the seeds of the open fuzz issues, which
+``sqla-fuzz-issues --open-seeds FUZZER`` prints.  ``--procs`` sets the number of worker processes (default: one per CPU);
 20000 seeds take a few seconds on 8 cores.  The exit status is 1 if
 anything was found.  ``--markdown FILE`` appends the report to a file,
 which the workflow uses for the run summary.

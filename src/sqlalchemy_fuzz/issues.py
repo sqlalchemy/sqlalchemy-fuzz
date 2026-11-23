@@ -14,6 +14,13 @@ An issue tracks the SQLAlchemy issues it links to, as
 ``sqlalchemy/sqlalchemy#NNNN`` in its body or comments, or by being
 mentioned from them.  Once its check passes on every SQLAlchemy branch in
 the run and every linked SQLAlchemy issue is closed, the issue is closed.
+
+A check passing says nothing about seeds the run didn't try, and most
+findings come from sampled seeds, which the next run doesn't sample
+again.  So before the fuzzers run, ``sqla-fuzz-issues --open-seeds
+FUZZER`` lists the seeds named in the fuzzer's open issues, which the run
+passes to ``sqla-fuzz --retry``; an issue is only closed or labeled
+passing when every seed it names was run, on every branch.
 While a linked issue is still open, it gets the ``fuzz-passing`` label and
 waits.  A check that fails again later gets a new issue, which links to
 the closed one.
@@ -43,6 +50,25 @@ SQLALCHEMY_REPO = "sqlalchemy/sqlalchemy"
 SQLALCHEMY_LINK = re.compile(
     r"sqlalchemy/sqlalchemy(?:#|/issues/|/pull/)(\d+)"
 )
+
+
+def issue_seeds(fuzzer, text):
+    """The seeds an issue's body and comments name for ``fuzzer``: in
+    ``sqla-fuzz FUZZER --replay SEED`` commands, or as ``seed SEED:``
+    before a crash's traceback, as older reports gave them."""
+    pattern = re.compile(
+        rf"sqla-fuzz {re.escape(fuzzer)} --replay (\d+)" r"|^seed (\d+):$",
+        re.M,
+    )
+    return {int(a or b) for a, b in pattern.findall(text)}
+
+
+def seeds_missed(summary, seeds):
+    """The seeds in ``seeds`` that the run of ``summary`` didn't cover."""
+    lo, hi = summary["seeds"]
+    retried = set(summary.get("retried") or ())
+    return {seed for seed in seeds if not (lo <= seed < hi or seed in retried)}
+
 
 INTRO = """\
 Filed by the weekly fuzz run.  This issue tracks the **{check}** check of \
@@ -126,14 +152,37 @@ class GitHub:
         issues = json.loads(out or "[]")
         return max((i["number"] for i in issues), default=None)
 
+    def open_issues_text(self, label_prefix):
+        """{number: (labels, text)} of the open fuzz-finding issues with a
+        label starting with ``label_prefix``; text is the body and all
+        comments"""
+        out = self._gh(
+            "issue",
+            "list",
+            "--label",
+            FINDING_LABEL,
+            "--state",
+            "open",
+            "--limit",
+            "1000",
+            "--json",
+            "number,labels,body,comments",
+        )
+        result = {}
+        for issue in json.loads(out or "[]"):
+            labels = {lbl["name"] for lbl in issue["labels"]}
+            if any(label.startswith(label_prefix) for label in labels):
+                result[issue["number"]] = (labels, _issue_text(issue))
+        return result
+
+    def issue_text(self, number):
+        out = self._gh("issue", "view", str(number), "--json", "body,comments")
+        return _issue_text(json.loads(out))
+
     def linked_issues(self, number):
         """{number: state} of the SQLAlchemy issues an issue links to,
         in its body or comments, or that mention it."""
-        out = self._gh("issue", "view", str(number), "--json", "body,comments")
-        issue = json.loads(out)
-        text = "\n".join(
-            [issue["body"]] + [c["body"] for c in issue["comments"]]
-        )
+        text = self.issue_text(number)
         linked = {int(n) for n in SQLALCHEMY_LINK.findall(text)}
         out = self._gh(
             "api",
@@ -180,6 +229,19 @@ class GitHub:
         self._gh(*args, write=True)
 
 
+def _issue_text(issue):
+    return "\n".join([issue["body"]] + [c["body"] for c in issue["comments"]])
+
+
+def open_seeds(gh, fuzzer):
+    """The seeds named in the open issues for ``fuzzer``, for
+    ``sqla-fuzz --retry``."""
+    seeds = set()
+    for _, text in gh.open_issues_text(f"{fuzzer}:").values():
+        seeds |= issue_seeds(fuzzer, text)
+    return sorted(seeds)
+
+
 def render_findings(summaries, check, run_url):
     lines = [f"Run: {run_url}", ""]
     for summary in summaries:
@@ -193,7 +255,7 @@ def render_findings(summaries, check, run_url):
             ]
             for entry in summary["crashes"]:
                 lines += [
-                    f"seed {entry['seed']}:",
+                    f"`{report.replay_command(summary, entry['seed'])}`:",
                     "```",
                     entry["traceback"],
                     "```",
@@ -225,8 +287,10 @@ def file_issues(summaries, gh, run_url, max_new, refs_tested):
     refs = collections.defaultdict(set)
     descriptions = {}
     subjects = {}
+    by_fuzzer = collections.defaultdict(list)
     for summary in summaries:
         fuzzer = summary["fuzzer"]
+        by_fuzzer[fuzzer].append(summary)
         refs[fuzzer].add(summary["target"]["ref"])
         subjects[fuzzer] = summary.get("subject", "statement")
         for check, description in summary["checks"].items():
@@ -266,12 +330,29 @@ def file_issues(summaries, gh, run_url, max_new, refs_tested):
                     f"leaving #{number}"
                 )
                 continue
+            # the seeds that found the problem have to pass too; most
+            # were sampled, and this run sampled others
+            missed = set()
+            seeds = issue_seeds(fuzzer, gh.issue_text(number))
+            for summary in by_fuzzer[fuzzer]:
+                missed |= seeds_missed(summary, seeds)
+            if missed:
+                print(
+                    f"{label}: passing, but seeds "
+                    f"{', '.join(map(str, sorted(missed)))} from #{number} "
+                    f"weren't run; leaving #{number}",
+                    file=sys.stderr,
+                )
+                continue
             branches = " and ".join(f"`{ref}`" for ref in sorted(refs_tested))
             linked = gh.linked_issues(number)
             still_open = [n for n, state in linked.items() if state == "open"]
             if not still_open:
                 print(f"{label}: passing, closing #{number}")
-                text = f"No failures for this check on {branches} in {run_url}"
+                text = (
+                    f"No failures for this check on {branches} in "
+                    f"{run_url}, including the seeds listed in this issue"
+                )
                 if linked:
                     text += (
                         ", and "
@@ -289,7 +370,8 @@ def file_issues(summaries, gh, run_url, max_new, refs_tested):
                 gh.comment(
                     number,
                     f"No failures for this check on {branches} in "
-                    f"{run_url}.  Leaving this open until "
+                    f"{run_url}, including the seeds listed in this issue.  "
+                    "Leaving this open until "
                     + _issue_list(still_open)
                     + " is closed.",
                 )
@@ -343,13 +425,20 @@ def main(argv=None):
         "issues, at most one open issue per fuzzer and check.",
     )
     parser.add_argument(
-        "results", nargs="+", help="JSON files written by sqla-fuzz --json"
+        "results", nargs="*", help="JSON files written by sqla-fuzz --json"
+    )
+    parser.add_argument(
+        "--open-seeds",
+        metavar="FUZZER",
+        help="instead, print the seeds named in FUZZER's open issues, "
+        "comma separated, for sqla-fuzz --retry",
     )
     parser.add_argument(
         "--repo", default="sqlalchemy/sqlalchemy-fuzz", help="owner/name"
     )
     parser.add_argument(
-        "--run-url", required=True, help="link to the run, for the issues"
+        "--run-url",
+        help="link to the run, for the issues (required with " "results)",
     )
     parser.add_argument(
         "--refs",
@@ -371,6 +460,13 @@ def main(argv=None):
         help="print what would be done; still reads existing issues",
     )
     args = parser.parse_args(argv)
+
+    if args.open_seeds:
+        gh = GitHub(args.repo, args.dry_run)
+        print(",".join(str(seed) for seed in open_seeds(gh, args.open_seeds)))
+        return 0
+    if not args.results or not args.run_url:
+        parser.error("results and --run-url are required")
 
     summaries = []
     for path in args.results:

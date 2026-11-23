@@ -14,6 +14,10 @@ name: Fuzz
 # seeded with the run id, so main and rel_2_0 get the same seeds and a
 # rerun of a job repeats them.
 #
+# every run also retries the seeds named in the open issues, so that an
+# issue found by a sampled seed isn't closed just because the next run
+# sampled different seeds; an issue is only closed once its own seeds pass.
+#
 # a push to main that changes the fuzzers also runs them, without filing
 # issues, so a new or changed fuzzer gets a run to link to right away.
 #
@@ -69,6 +73,10 @@ jobs:
     name: ${{ matrix.fuzzer }}-${{ matrix.ref }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # to read the seeds named in open issues
+      issues: read
     strategy:
       fail-fast: false
       matrix:
@@ -121,7 +129,17 @@ jobs:
           echo "SQLALCHEMY_REF=$REF" >> "$GITHUB_ENV"
           mkdir results
 
-      - name: Run on fixed and sampled seeds
+      - name: Collect the seeds named in open issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FUZZER: ${{ matrix.fuzzer }}
+        run: |
+          RETRY=$(.venv/bin/sqla-fuzz-issues \
+            --repo "$GITHUB_REPOSITORY" --open-seeds "$FUZZER")
+          echo "seeds from open issues: ${RETRY:-none}"
+          echo "RETRY=$RETRY" >> "$GITHUB_ENV"
+
+      - name: Run on fixed, sampled and retried seeds
         env:
           SEEDS: ${{ inputs.seeds || '0:20000' }}
           SAMPLE: ${{ inputs.sample || '20000' }}
@@ -131,6 +149,7 @@ jobs:
           .venv/bin/sqla-fuzz "$FUZZER" \
             --seeds "$SEEDS" \
             --sample "$SAMPLE" --sample-seed "$SAMPLE_SEED" \
+            --retry "$RETRY" \
             --markdown "$GITHUB_STEP_SUMMARY" \
             --json "results/$FUZZER-$SQLALCHEMY_REF.json"
 

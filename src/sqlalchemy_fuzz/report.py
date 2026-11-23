@@ -25,6 +25,9 @@ def run_command(summary):
     sample = summary.get("sample")
     if sample:
         cmd += f" --sample {sample['count']} --sample-seed {sample['seed']}"
+    retried = summary.get("retried")
+    if retried:
+        cmd += f" --retry {','.join(str(seed) for seed in retried)}"
     return cmd
 
 
@@ -35,6 +38,11 @@ def seeds_text(summary):
     sample = summary.get("sample")
     if sample:
         parts.append(f"{sample['count']} sampled seeds")
+    retried = summary.get("retried")
+    if retried:
+        parts.append(f"{len(retried)} seeds from earlier findings")
+    if len(parts) > 2:
+        parts = [", ".join(parts[:-1])] + parts[-1:]
     return " and ".join(parts) or "no seeds"
 
 
@@ -118,7 +126,7 @@ def render_markdown(summary):
         lines += [f"### crashes: {stats['crash']} seeds", ""]
         for entry in summary["crashes"]:
             lines += [
-                f"seed {entry['seed']}:",
+                f"`{replay_command(summary, entry['seed'])}`:",
                 "```",
                 entry["traceback"],
                 "```",

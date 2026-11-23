@@ -75,11 +75,14 @@ def describe_target():
     }
 
 
-def summarize(fuzzer, fixed, sample, stats, findings, invalid, crashes, show):
+def summarize(
+    fuzzer, fixed, sample, retried, stats, findings, invalid, crashes, show
+):
     """Return a JSON-serializable summary of a run.
 
     ``fixed`` is the ``(lo, hi)`` range of fixed seeds, ``sample`` is
-    ``{"count": n, "seed": sample_seed}`` or None.
+    ``{"count": n, "seed": sample_seed}`` or None, ``retried`` the list of
+    seeds given with ``--retry``.
 
     """
     lo, hi = fixed
@@ -133,6 +136,7 @@ def summarize(fuzzer, fixed, sample, stats, findings, invalid, crashes, show):
         "fuzz_sha": os.environ.get("SQLALCHEMY_FUZZ_SHA"),
         "seeds": [lo, hi],
         "sample": sample,
+        "retried": sorted(retried),
         "stats": {
             key: stats[key] for key in ("diff", "ok", "invalid", "crash")
         },

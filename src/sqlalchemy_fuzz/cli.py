@@ -23,6 +23,15 @@ def _seed_range(text):
     return lo, hi
 
 
+def _seed_list(text):
+    try:
+        return sorted({int(x) for x in text.split(",") if x.strip()})
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected seeds like 12,345, got {text!r}"
+        )
+
+
 def make_parser():
     parser = argparse.ArgumentParser(
         prog="sqla-fuzz",
@@ -71,6 +80,15 @@ def make_parser():
             "ones again (default: random, shown in the report)",
         )
         sub.add_argument(
+            "--retry",
+            type=_seed_list,
+            default=[],
+            metavar="SEED,...",
+            help="also run these seeds, e.g. the ones that failed in "
+            "earlier runs (the workflow passes the seeds of the open fuzz "
+            "issues, so that an issue isn't closed before they pass)",
+        )
+        sub.add_argument(
             "--procs",
             type=int,
             default=None,
@@ -102,8 +120,10 @@ def main(argv=None):
     fuzzer = FUZZERS[args.fuzzer]
 
     if args.replay is not None:
-        if args.sample or args.sample_seed is not None:
-            parser.error("--replay runs one seed; it takes no --sample")
+        if args.sample or args.sample_seed is not None or args.retry:
+            parser.error(
+                "--replay runs one seed; it takes no --sample or --retry"
+            )
         print(f"Testing {report.target_text(runner.describe_target())}.")
         fuzzer.replay(args.replay)
         return 0
@@ -120,6 +140,9 @@ def main(argv=None):
         )
         seeds += sampled
         sample = {"count": len(sampled), "seed": sample_seed}
+    # run every seed once, even if it was also sampled or is in the range
+    retried = args.retry
+    seeds += sorted(set(retried) - set(seeds))
 
     stats, findings, invalid, crashes = runner.run_seeds(
         fuzzer, seeds, args.procs
@@ -128,6 +151,7 @@ def main(argv=None):
         fuzzer,
         args.seeds,
         sample,
+        retried,
         stats,
         findings,
         invalid,
