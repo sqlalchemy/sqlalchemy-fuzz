@@ -165,6 +165,52 @@ Fuzzers
     relationship has ``order_by``.  SQL statement counts aren't compared,
     as they legitimately differ between strategies.
 
+``engine-url``
+    Engine URL construction, query manipulation and render/parse round
+    trips.  Each seed generates driver, optional credentials, host, port
+    (integer, zero, or numeric strings including a leading zero), database
+    and a query mapping whose values are scalars or tuples, lists and
+    ``UserList`` sequences, including empty and singleton sequences.  One
+    to three steps replace or append query pairs, update by dict, ``set()``
+    or query string, and remove repeated names from lists, tuples, sets,
+    iterators and generators.  Expected fields and queries are modeled as
+    plain tuples and dicts, never taken from ``URL.create()`` or another
+    operation under test, and each check starts from the model.  Checks
+    that the URL:
+
+    * **construction**: has the same typed fields and query after
+      ``URL.create()``, single and incremental ``set()``, and a reordered
+      query dict
+    * **query_update**: has the expected query after equivalent pair,
+      dict, ``set()`` and query-string updates, replacing or appending
+    * **query_remove**: removes the same names from any iterable
+    * **round_trip**: keeps its components when rendered with
+      ``render_as_string(hide_password=False)`` and parsed with
+      ``make_url()``
+    * **immutability**: is unaffected by later operations, by mutating
+      input query lists and mappings after construction/updates, and by
+      changes to earlier results
+    * **equality**: compares and hashes equally across equivalent
+      constructions
+    * **raises**: accepts or rejects equivalent invalid fields and query
+      values consistently, and requires explicitly nested query sequences
+      to be rejected by creation, replacement and update entry points
+      instead of being accepted and failing later (`#13889
+      <https://github.com/sqlalchemy/sqlalchemy/issues/13889>`_)
+
+    Query strings cannot distinguish a scalar from a singleton sequence or
+    express a zero-length sequence.  Wire checks compare normalized values
+    and omit unrepresentable cases.  On branches without
+    ``make_url(keep_blank_values=...)`` (2.1+, `#13697
+    <https://github.com/sqlalchemy/sqlalchemy/issues/13697>`_), blank query
+    values are dropped on parsing, so round trips and query-string updates
+    skip them; this is tracked separately from database quoting in seed
+    features (``blank query value`` vs. ``database @`` / ``database ?``).
+    On 2.0 the legacy renderer does not quote the database portion
+    (`#11234 <https://github.com/sqlalchemy/sqlalchemy/issues/11234>`_), so
+    round trips with a database containing ``@`` or ``?`` are skipped on
+    2.0 only; main keeps those checks.
+
 
 Bugs found
 ----------
