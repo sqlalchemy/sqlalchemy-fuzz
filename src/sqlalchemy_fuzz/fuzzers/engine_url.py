@@ -382,12 +382,13 @@ def _run(spec):
         )
         for label, fn in nested_checks:
             result = call_invalid(fn)
-            diff(
-                "raises",
-                "nested query " + label,
-                "TypeError/ValueError",
-                result,
-            )
+            if result not in ("TypeError", "ValueError"):
+                diff(
+                    "raises",
+                    "nested query " + label,
+                    "TypeError/ValueError",
+                    result,
+                )
 
     query = dict(model_query)
     base = _model_url(Model(model_fields, query))
