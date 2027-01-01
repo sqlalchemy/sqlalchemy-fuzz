@@ -15,18 +15,21 @@ that explicitly nested query sequences are rejected at the public boundary
 
 Query strings cannot distinguish a scalar from a singleton sequence or
 express a zero-length sequence.  Round trips and query strings compare
-normalized values on the wire and omit unrepresentable cases.  On branches
-without the ``keep_blank_values`` option (2.1+), blank query values are
-dropped by ``make_url()``, so those cases are skipped there.  On 2.0, which
-does not quote the database portion (#11234), a database containing ``@``
-or ``?`` cannot be represented in a rendered URL and is skipped there only.
+normalized values after dropping empty sequences and, on 2.0, blanks.
+On 2.0, which does not quote the database portion (#11234), project out
+only an unrepresentable database containing ``@`` or ``?``. Count full,
+lossy and projected round trips separately.
 Never use real connection details or load a dialect.
 """
 
+from collections import Counter
 from collections import UserList
+import copy
 from dataclasses import dataclass
 import inspect
+import pickle
 import random
+import re
 import traceback
 from urllib.parse import urlencode
 
@@ -38,7 +41,14 @@ from sqlalchemy.util import immutabledict
 NAME = "engine-url"
 DESCRIPTION = "Equivalent ways to construct and manipulate engine URLs"
 SUBJECT = "URL"
+REPORT_PATHS = True
+METRICS = ("full round trips", "lossy round trips", "projected round trips")
 CHECKS = {
+    "normalized": "exposes the expected sequences in normalized_query",
+    "distinct": "distinguishes URLs differing in one component",
+    "copies": "preserves its state through copying and pickling",
+    "translation": "translates connection arguments as documented",
+    "state": "preserves modeled fields across successive changes",
     "construction": "has the same typed fields after create and set",
     "query_update": "has the expected query after equivalent updates",
     "query_remove": "removes the same names from any iterable",
@@ -75,6 +85,7 @@ class Scenario:
     steps: list
     invalid: dict
     nested_invalid: dict = None
+    changes: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -127,7 +138,12 @@ def scenario(seed):
         )
     )
     nested_invalid = pick(_NESTED_CHOICES)
-    return Scenario(fields, query, steps, invalid, nested_invalid)
+    # Draw after all legacy inputs so existing seeds remain replayable.
+    changes = tuple(
+        (pick(("set", "clear", "copy", "pickle")), pick(_FIELDS[1:]))
+        for _ in steps
+    )
+    return Scenario(fields, query, steps, invalid, nested_invalid, changes)
 
 
 def _value(value):
@@ -136,6 +152,10 @@ def _value(value):
 
 def _values(value):
     return (value,) if isinstance(value, str) else tuple(value)
+
+
+_FIELDS = ("drivername", "username", "password", "host", "port", "database")
+_ALTERNATES = ("other", "name", "value", "db.example.org", 1234, "db")
 
 
 def _expected_fields(fields):
@@ -200,10 +220,16 @@ def _merge(query, pairs, append):
 
 
 def _wire(query):
-    return all(
-        value and (_BLANK_VALUES or "" not in value)
-        for value in _normalized(query).values()
-    )
+    result = {}
+    for key, values in _normalized(query).items():
+        kept = tuple(v for v in values if v or _BLANK_VALUES)
+        if kept:
+            result[key] = kept
+    return result
+
+
+def _pickle_copy(url):
+    return pickle.loads(pickle.dumps(url))
 
 
 def _legacy_database(fields):
@@ -219,7 +245,7 @@ def _model_url(model):
     return URL(*model.fields, immutabledict(model.query))
 
 
-def _run(spec):
+def _run(spec, counts):
     errors = {}
 
     def diff(check, path, expected, actual):
@@ -260,33 +286,47 @@ def _run(spec):
         if state is not None:
             saved.append((path, url, state))
 
-    def equal(path, expected, actual):
+    def equal(path, expected, actual, same=True):
+        check = "equality" if same else "distinct"
         diff(
-            "equality",
+            check,
             path,
-            (True, True, False, False),
+            (same, same, not same, not same, same, same),
             (
                 actual == expected,
                 expected == actual,
                 actual != expected,
                 expected != actual,
+                actual in {expected},
+                {expected: True}.get(actual, False),
             ),
         )
-        diff("equality", path + " hash", hash(expected), hash(actual))
+        if same:
+            diff(check, path + " hash", hash(expected), hash(actual))
 
     def round_trip(path, url, model):
-        if not _wire(model.query):
-            return
-        if _legacy_database(model.fields):
-            return
+        fields = model.fields
+        wire = _wire(model.query)
+        if _legacy_database(fields):
+            fields = fields[:-1] + (None,)
+            url = url._replace(database=None)
+            counts["projected round trips"] += 1
+        elif wire != _normalized(model.query):
+            counts["lossy round trips"] += 1
+        else:
+            counts["full round trips"] += 1
         rendered = url.render_as_string(hide_password=False)
         parsed = make_url(rendered, **_BLANKS)
         diff(
             "round_trip",
             path,
-            (_components(model.fields), _normalized(model.query)),
+            (_components(fields), wire),
             (_components(parsed[:-1]), _normalized(parsed.query)),
         )
+
+    def check_normalized(path, url, expected):
+        actual = attempt(path + " normalized", lambda: url.normalized_query)
+        diff("normalized", path, expected, actual)
 
     def check_url(
         check, path, model, got, equality_always=False, save_always=False
@@ -303,6 +343,8 @@ def _run(spec):
             _normalized(got.query),
         )
         matched = want == actual
+        if matched:
+            check_normalized(path, got, want[2])
         diff(check, path, want, actual)
         if matched or equality_always:
             attempt(path + " equality", equal, path, expected_url, got)
@@ -349,46 +391,55 @@ def _run(spec):
                 save_always=True,
             )
 
-    def call_invalid(fn, *args, **kw):
-        try:
-            fn(*args, **kw)
-        except (TypeError, ValueError) as exc:
-            return type(exc).__name__
-        except Exception as exc:
-            return ("unexpected", type(exc).__name__, str(exc))
-        return "accepted"
+    def check_extras(url, model):
+        fields = dict(zip(_FIELDS, model.fields))
+        for names in ({}, {"username": "user", "database": "dbname"}):
+            expected = {
+                names.get(k, k): v
+                for k, v in fields.items()
+                if k != "drivername" and v
+            }
+            diff(
+                "translation",
+                "renamed" if names else "default",
+                expected,
+                url.translate_connect_args(**names),
+            )
+        for key, value in zip(_FIELDS, _ALTERNATES):
+            other = url._replace(**{key: value})
+            equal(key, url, other, False)
+        other = url.set(query=dict(model.query, changed="yes"))
+        equal("query", url, other, False)
+        for fn in (copy.copy, copy.deepcopy, _pickle_copy):
+            got = attempt(fn.__name__, fn, url)
+            if got is not None:
+                check_url("copies", fn.__name__, model, got)
 
-    invalid_create = call_invalid(URL.create, **dict(inputs, **spec.invalid))
-    invalid_set = call_invalid(base.set, **spec.invalid)
-    for label, result in (
-        ("create", invalid_create),
-        ("set", invalid_set),
-    ):
-        if isinstance(result, tuple):
-            diff("raises", "invalid " + label, "TypeError/ValueError", result)
-    diff("raises", "invalid consistency", invalid_create, invalid_set)
+    attempt("extras", check_extras, base, base_model)
 
+    def check_invalid(label, invalid):
+        def reject(fn, *args, **kw):
+            try:
+                fn(*args, **kw)
+            except (TypeError, ValueError) as exc:
+                return type(exc).__name__
+            except Exception as exc:
+                result = (type(exc).__name__, str(exc))
+            else:
+                result = "accepted"
+            diff("raises", label + " " + fn.__name__, "rejection", result)
+            return result
+
+        create = reject(URL.create, **dict(inputs, **invalid))
+        replace = reject(base.set, **invalid)
+        diff("raises", label + " consistency", create, replace)
+        if "query" in invalid:
+            reject(base.update_query_dict, invalid["query"])
+            reject(base.update_query_pairs, list(invalid["query"].items()))
+
+    check_invalid("invalid " + next(iter(spec.invalid)), spec.invalid)
     if spec.nested_invalid is not None:
-        nested = spec.nested_invalid["query"]
-        nested_inputs = dict(inputs, query=nested)
-        nested_checks = (
-            ("create", lambda: URL.create(**nested_inputs)),
-            ("set", lambda: base.set(query=nested)),
-            ("update_query_dict", lambda: base.update_query_dict(nested)),
-            (
-                "update_query_pairs",
-                lambda: base.update_query_pairs(list(nested.items())),
-            ),
-        )
-        for label, fn in nested_checks:
-            result = call_invalid(fn)
-            if result not in ("TypeError", "ValueError"):
-                diff(
-                    "raises",
-                    "nested query " + label,
-                    "TypeError/ValueError",
-                    result,
-                )
+        check_invalid("nested query", spec.nested_invalid)
 
     query = dict(model_query)
     base = _model_url(Model(model_fields, query))
@@ -398,6 +449,36 @@ def _run(spec):
             mutable.append(value)
         grouped = _merge({}, pairs, append=False)
         mutable_maps.append(grouped)
+        if spec.changes:
+            op, key = spec.changes[i]
+            path = f"step {i} {op}"
+            fields = dict(zip(_FIELDS, model_fields))
+            if op in ("set", "clear"):
+                path += " " + key
+                changes = {key: None}
+                if op == "set":
+                    changes[key] = _ALTERNATES[_FIELDS.index(key)]
+                    if key == "password" and fields["username"] is None:
+                        changes["username"] = "name"
+                    fn = base.set
+                else:
+                    if key == "username":
+                        changes["password"] = None
+                    fn = base._replace
+                fields.update(changes)
+                got = attempt(path, fn, **changes)
+            else:
+                fn = copy.copy if op == "copy" else _pickle_copy
+                got = attempt(path, fn, base)
+            updated = _expected_fields(fields)
+            model = Model(updated, query)
+            if got is None:
+                base = _model_url(model)
+            else:
+                if updated != model_fields:
+                    attempt(path, equal, path, base, got, False)
+                base = check_url("state", path, model, got)
+            model_fields = updated
         start = base
 
         def compare_update(path, model, fn, *args, **kw):
@@ -420,6 +501,7 @@ def _run(spec):
             actual = (_components(got[:-1]), _normalized(got.query))
             diff("query_update", path, want, actual)
             if want == actual:
+                check_normalized(path, got, want[1])
                 save(path, got)
                 attempt(
                     path + " round trip",
@@ -456,14 +538,15 @@ def _run(spec):
                 start.set,
                 query=set_query,
             )
-            if _wire(grouped):
-                string = urlencode(grouped, doseq=True)
-                compare_string(
-                    f"step {i} {label} string",
-                    step_model,
-                    string,
-                    append,
-                )
+            # Drop unrepresented values *before* merging: a missing
+            # replacement key leaves the original value untouched.
+            wire_query = _merge(query, _wire(grouped).items(), append)
+            compare_string(
+                f"step {i} {label} string",
+                Model(model_fields, wire_query),
+                urlencode(grouped, doseq=True),
+                append,
+            )
             if append == chosen:
                 next_query = next_model_query
                 base = result
@@ -502,19 +585,27 @@ def _run(spec):
 
 def trial(seed):
     try:
-        errors = _run(scenario(seed))
+        counts = Counter()
+        errors = _run(scenario(seed), counts)
     except Exception:
         return seed, "crash", traceback.format_exc(limit=4)
     if errors:
-        return seed, "diff", tuple(errors)
-    return seed, "ok", None
+        kinds = {
+            f"{check}[{re.sub(r'step [0-9]+ ', '', path)}]"
+            for check, diffs in errors.items()
+            for path, _, _ in diffs
+        }
+        return seed, "diff", tuple(sorted(kinds)), counts
+    return seed, "ok", None, counts
 
 
 def replay(seed):
     spec = scenario(seed)
     print(spec)
     try:
-        errors = _run(spec)
+        counts = Counter()
+        errors = _run(spec, counts)
+        print("Round trips:", dict(counts))
     except Exception:
         traceback.print_exc()
         return
@@ -564,6 +655,8 @@ def seed_features(seed):
             features.add("remove")
         if append:
             features.add("append")
+    for op, key in spec.changes:
+        features.add(f"{op} {key}" if op in ("set", "clear") else op)
     if isinstance(spec.invalid, dict):
         key = next(iter(spec.invalid), None)
         if key is not None:

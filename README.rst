@@ -173,7 +173,10 @@ Fuzzers
     ``UserList`` sequences, including empty and singleton sequences.  One
     to three steps replace or append query pairs, update by dict, ``set()``
     or query string, and remove repeated names from lists, tuples, sets,
-    iterators and generators.  Expected fields and queries are modeled as
+    iterators and generators.  Before each step the fuzzer sets or clears
+    a field, copies the URL or round trips it through pickle.  These extra
+    choices are drawn last to preserve earlier seeds' inputs.
+    Expected fields and queries are modeled as
     plain tuples and dicts, never taken from ``URL.create()`` or another
     operation under test, and each check starts from the model.  Checks
     that the URL:
@@ -192,24 +195,35 @@ Fuzzers
       changes to earlier results
     * **equality**: compares and hashes equally across equivalent
       constructions
-    * **raises**: accepts or rejects equivalent invalid fields and query
-      values consistently, and requires explicitly nested query sequences
-      to be rejected by creation, replacement and update entry points
-      instead of being accepted and failing later (`#13889
+    * **distinct**: distinguishes single-component changes with equality,
+      inequality, set membership and dictionary lookup
+    * **normalized**: exposes the modeled sequences in ``normalized_query``
+    * **copies**: retains its fields and query through shallow and deep
+      copies and pickling
+    * **state**: retains the expected state across interleaved field and
+      query changes, including clearing fields with ``_replace()``
+    * **translation**: translates non-false fields to connection arguments
+      under default and alternate names
+    * **raises**: rejects each invalid input independently, even if all
+      entry points agree.  Includes explicitly nested query sequences
+      at creation, replacement and update (`#13889
       <https://github.com/sqlalchemy/sqlalchemy/issues/13889>`_)
 
     Query strings cannot distinguish a scalar from a singleton sequence or
-    express a zero-length sequence.  Wire checks compare normalized values
-    and omit unrepresentable cases.  On branches without
-    ``make_url(keep_blank_values=...)`` (2.1+, `#13697
-    <https://github.com/sqlalchemy/sqlalchemy/issues/13697>`_), blank query
-    values are dropped on parsing, so round trips and query-string updates
-    skip them; this is tracked separately from database quoting in seed
-    features (``blank query value`` vs. ``database @`` / ``database ?``).
-    On 2.0 the legacy renderer does not quote the database portion
-    (`#11234 <https://github.com/sqlalchemy/sqlalchemy/issues/11234>`_), so
-    round trips with a database containing ``@`` or ``?`` are skipped on
-    2.0 only; main keeps those checks.
+    express a zero-length sequence.  Wire checks normalize singletons and
+    drop empty sequences.  They retain blanks with ``keep_blank_values``
+    where available (`#13697
+    <https://github.com/sqlalchemy/sqlalchemy/issues/13697>`_) and model
+    their loss otherwise.  For query-string updates the model drops
+    unrepresented values before merging.  On 2.0 only, project out a
+    database containing ``@`` or ``?`` before rendering (`#11234
+    <https://github.com/sqlalchemy/sqlalchemy/issues/11234>`_), still
+    checking every other field.
+
+    The report counts round-trip attempts, not seeds: projected if the
+    database was removed, otherwise lossy if query values were dropped,
+    otherwise full.  Each failing check lists the number of distinct
+    seeds and an example replay command for each failing operation.
 
 
 Bugs found

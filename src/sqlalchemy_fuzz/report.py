@@ -60,6 +60,14 @@ def render_check(summary, check):
     info = summary["failed"][check]
     subject = summary.get("subject", "statement")
     lines = [f"The {subject} {summary['checks'][check]}.", ""]
+    if info.get("paths"):
+        lines += ["By operation (seed count and first example):", ""]
+        for path, entry in sorted(info["paths"].items()):
+            lines.append(
+                f"- `{path}`: {entry['count']} "
+                f"(`{replay_command(summary, entry['seed'])}`)"
+            )
+        lines.append("")
     if info["by_mapping"]:
         lines += [
             "By mapping: "
@@ -115,6 +123,11 @@ def render_markdown(summary):
         "exact differences.",
         "",
     ]
+    if summary.get("metrics"):
+        lines += [
+            ", ".join(f"{k}: {v}" for k, v in summary["metrics"].items()),
+            "",
+        ]
     if not summary["failed"] and not stats["crash"]:
         lines += ["No differences found.", ""]
 

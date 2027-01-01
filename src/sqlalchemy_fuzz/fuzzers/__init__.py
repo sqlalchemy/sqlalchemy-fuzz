@@ -16,6 +16,14 @@ A fuzzer is a module providing:
     names that may appear in brackets after a check name, e.g.
     ``repeat[default]``, in the order they should be reported
 
+``REPORT_PATHS`` (optional)
+    report bracketed names as operation paths with example seeds instead
+    of a fixed list of mappings
+
+``METRICS`` (optional)
+    extra counter names (distinct from the status names). Trials can
+    append a fourth item, a dict of counts to sum over the run.
+
 ``CASES`` (optional)
     for a fuzzer that enumerates its scenarios, the number of them; seed N
     is case N, and ``--sample`` draws seeds from ``range(CASES)`` rather

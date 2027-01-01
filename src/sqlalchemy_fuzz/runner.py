@@ -45,10 +45,12 @@ def run_seeds(fuzzer, seeds, procs=None):
     crashes = []
     invalid = collections.Counter()
     with multiprocessing.Pool(procs, initializer=fuzzer.init_worker) as pool:
-        for seed, status, info in pool.imap_unordered(
+        for seed, status, info, *metrics in pool.imap_unordered(
             fuzzer.trial, seeds, chunksize=20
         ):
             stats[status] += 1
+            for counts in metrics:
+                stats.update(counts)
             if status == "diff":
                 findings.append((seed, info))
             elif status == "crash":
@@ -109,6 +111,13 @@ def summarize(
             m for _, _, mappings, _ in items for m in mappings if m
         )
         counts = collections.Counter(x for _, f, _, _ in items for x in f)
+        paths = {}
+        if getattr(fuzzer, "REPORT_PATHS", False):
+            for seed, _, mappings, _ in items:
+                for path in mappings:
+                    if path:
+                        paths.setdefault(path, {"seed": seed, "count": 0})
+                        paths[path]["count"] += 1
         failed[check] = {
             "count": len(items),
             # failures in the fixed range point at a recent change, rather
@@ -119,6 +128,7 @@ def summarize(
                 for m in mappings_order
                 if m in mapping_counts
             },
+            **({"paths": paths} if paths else {}),
             "common": sorted(set.intersection(*(f for _, f, _, _ in items))),
             "frequent": counts.most_common(8),
             "seeds": [
@@ -140,6 +150,11 @@ def summarize(
         "stats": {
             key: stats[key] for key in ("diff", "ok", "invalid", "crash")
         },
+        **(
+            {"metrics": {key: stats[key] for key in fuzzer.METRICS}}
+            if hasattr(fuzzer, "METRICS")
+            else {}
+        ),
         "failed": failed,
         "crashes": [
             {"seed": seed, "traceback": tb.strip()}
